@@ -15,6 +15,8 @@ use scx_panda::topology::{
 const K_CODEL_FLOOR: u64 = 1147;
 const K_CODEL_MAX: u64 = 3277;
 
+const STRIDE: usize = MAX_AFFINITY_CANDIDATES as usize;
+
 // THE 12C REFERENCE: SIX SMT PAIRS {c, c+6}, TWO L3 DOMAINS OF THREE CORES,
 // ONE SOCKET.
 fn box_12c() -> CpuTopology {
@@ -82,6 +84,30 @@ fn bpf_window(tau_ns: u64) -> (u64, u64) {
     (floor, max)
 }
 
+// ONE CPU'S ROW AS THE MAP HOLDS IT, UP TO ITS SENTINEL.
+fn row(table: &[u32], cpu: usize) -> Vec<u32> {
+    table[cpu * STRIDE..(cpu + 1) * STRIDE]
+        .iter()
+        .copied()
+        .take_while(|&c| c != u32::MAX)
+        .collect()
+}
+
+// EVERY WALK STOPS AT THE FIRST PEER OUTSIDE ITS ANCHOR'S DOMAIN, SO EACH ONLINE
+// CPU'S STORED ROW MUST HOLD ALL OF ITS DOMAIN'S ONLINE PEERS AS AN UNBROKEN
+// PREFIX.
+fn assert_domain_prefix(t: &CpuTopology, table: &[u32], dom: &[u32]) {
+    for &cpu in &t.online {
+        let r = row(table, cpu);
+        let own: Vec<bool> = r.iter().map(|&c| dom[c as usize] == dom[cpu]).collect();
+        assert!(own.windows(2).all(|w| w[0] || !w[1]),
+                "cpu {} row leaves its domain and returns: {:?}", cpu, r);
+        let peers = t.online.iter().filter(|&&c| c != cpu && dom[c] == dom[cpu]).count();
+        assert_eq!(own.iter().filter(|&&o| o).count(), peers.min(STRIDE), "cpu {} row {:?}", cpu, r);
+    }
+    assert!(t.check_domain_prefix(table, dom).is_ok(), "the loader refuses a table the walks can read");
+}
+
 #[test]
 fn cpu_list_parses_ranges_and_singles() {
     assert_eq!(parse_cpu_list("0,6"), vec![0, 6]);
@@ -129,6 +155,18 @@ fn effective_resistance_is_a_metric_with_three_rungs() {
     let same_l3 = reff[1];
     let cross_l3 = reff[3];
     assert!(smt < same_l3 && same_l3 < cross_l3, "{} {} {}", smt, same_l3, cross_l3);
+    // THE STORED ROWS: THE SIBLING, THE REST OF THE L3, THEN THE OTHER L3, BY
+    // CPU ID INSIDE EACH. EVERY PEER OF ONE RUNG SITS AT ONE R_eff ON THIS
+    // GRAPH, SO THE ORDER INSIDE A RUNG IS THE ID'S.
+    let table = t.rank_table(&rank);
+    for cpu in 0..n {
+        let sib = (cpu + 6) % 12;
+        let l3 = |c: usize| (c % 6) / 3;
+        let mut want = vec![sib as u32];
+        want.extend((0..n).filter(|&c| c != cpu && c != sib && l3(c) == l3(cpu)).map(|c| c as u32));
+        want.extend((0..n).filter(|&c| l3(c) != l3(cpu)).map(|c| c as u32));
+        assert_eq!(row(&table, cpu), want, "cpu {}", cpu);
+    }
 }
 
 #[test]
@@ -146,19 +184,20 @@ fn domains_follow_the_l3_seam() {
     }
     let (_, rank, _) = t.compute_resistance_affinity();
     // FIVE SAME-DOMAIN PEERS BEFORE THE FIRST CROSS-DOMAIN SLOT.
-    assert_eq!(t.min_in_domain_peers(&rank, &dom), 5);
-    // LEAVES ARE L2 GROUPS: AN SMT PAIR SHARES NO CUT, A SAME-L3 PAIR
-    // CROSSES A TIGHT SEAM (HIGH phi), A CROSS-L3 PAIR A LOOSE ONE (LOW).
-    let phi = t.domain_cross_phi_matrix(&tree);
-    assert_eq!(phi[6], u32::MAX);
-    assert_ne!(phi[1], u32::MAX);
-    assert_ne!(phi[3], u32::MAX);
-    assert!(phi[3] < phi[1], "{} {}", phi[3], phi[1]);
-    assert_eq!(phi[3], phi[3 * 12]);
+    let table = t.rank_table(&rank);
+    assert_domain_prefix(&t, &table, &dom);
+    for cpu in 0..12 {
+        assert_eq!(row(&table, cpu).len(), 11, "cpu {}", cpu);
+    }
+    // LEAVES ARE THE SIX L2 GROUPS, AND THE ROOT CUT IS THE CROSS-L3 SEAM, THE
+    // LOOSEST ON THE MACHINE: EVERY CUT INSIDE AN L3 READS A HIGHER phi.
+    assert_eq!(tree.leaves().len(), 6);
+    let phis = tree.cut_phis();
+    assert!(phis[1..].iter().all(|&p| phis[0] < p), "{:?}", phis);
 }
 
 #[test]
-fn two_cores_one_l3_price_nothing() {
+fn two_cores_one_l3() {
     let t = CpuTopology {
         nr_cpus: 2,
         online: vec![0, 1],
@@ -227,7 +266,7 @@ fn the_factored_pseudoinverse_agrees_with_the_eigensolve() {
 
 // A PART PAST THE EIGENSOLVE'S REACH TAKES THE FACTOR AND THE WALK CUT:
 // 128 CPUs IN EIGHT L3s. ITS DOMAINS ARE ITS L3s, SLOT 0 OF EVERY ROW IS THE
-// SMT SIBLING, AND THE PEER COUNT IS THE DOMAIN'S.
+// SMT SIBLING, AND THE STORED ROW OPENS ON THE DOMAIN'S FIFTEEN PEERS.
 #[test]
 fn a_wide_part_keeps_its_l3s() {
     let t = box_grid(8, 8, true);
@@ -242,9 +281,11 @@ fn a_wide_part_keeps_its_l3s() {
             assert_eq!(dom[a] == dom[b], t.llc_domain[a] == t.llc_domain[b], "cpus {} {}", a, b);
         }
     }
-    assert_eq!(t.min_in_domain_peers(&rank, &dom), 15);
+    let table = t.rank_table(&rank);
+    assert_domain_prefix(&t, &table, &dom);
     for cpu in 0..n {
         assert_eq!(rank[cpu * n], ((cpu + 64) % 128) as u32, "cpu {} slot 0", cpu);
+        assert_eq!(row(&table, cpu).len(), n - 1, "cpu {}", cpu);
     }
 }
 
@@ -257,25 +298,22 @@ fn the_solver_at_scale() {
         let t = box_grid(l3s, cores, true);
         let n = t.nr_cpus;
         let t0 = std::time::Instant::now();
-        let (reff, rank, spectrum) = t.compute_resistance_affinity();
+        let (_, rank, spectrum) = t.compute_resistance_affinity();
         let t1 = std::time::Instant::now();
         let tree = t.compute_domain_tree();
-        let phi = t.domain_cross_phi_matrix(&tree);
         let nd = t.domain_count();
         let dom = t.domain_partition(&tree, nd);
-        let peers = t.min_in_domain_peers(&rank, &dom);
-        let tb = t.affinity_tables(&reff, &rank, spectrum.phi_dist_scale_q16,
-                                   spectrum.codel_eq_ns, &phi);
+        let table = t.rank_table(&rank);
         let t2 = std::time::Instant::now();
-        println!("SOLVER cpus={} spectrum={:?} tree_and_tables={:?} lambda2={:.3} tau={} eq={} domains={} peers={}",
-                 n, t1 - t0, t2 - t1, spectrum.fiedler, spectrum.tau_ns, spectrum.codel_eq_ns, nd, peers);
+        println!("SOLVER cpus={} spectrum={:?} tree_and_table={:?} lambda2={:.3} tau={} eq={} domains={}",
+                 n, t1 - t0, t2 - t1, spectrum.fiedler, spectrum.tau_ns, spectrum.codel_eq_ns, nd);
         assert!((spectrum.fiedler - n as f64).abs() < 1e-6 * n as f64);
         assert_eq!(nd, l3s);
         for a in 0..n {
             assert_eq!(dom[a], dom[(a + n / 2) % n], "cpu {} and its sibling", a);
         }
-        assert_eq!(tb.rank.len(), n * MAX_AFFINITY_CANDIDATES as usize);
-        assert_eq!(peers, 15);
+        assert_eq!(table.len(), n * STRIDE);
+        assert_domain_prefix(&t, &table, &dom);
     }
 }
 
@@ -296,8 +334,6 @@ fn eight_of_twelve_online_keeps_two_domains() {
         assert_eq!(dom[b], dom[3], "cpu {} with cpu 3", b);
     }
     assert_ne!(dom[0], dom[3]);
-    // THE SECOND L3'S THREE CPUs EACH HAVE TWO PEERS IN IT.
-    assert_eq!(t.min_in_domain_peers(&rank, &dom), 2);
     for cpu in 0..8 {
         let row = &rank[cpu * n..cpu * n + n];
         assert!(row[..7].iter().all(|&c| c < 8 && c as usize != cpu), "cpu {} row {:?}", cpu, row);
@@ -325,28 +361,16 @@ fn eight_of_twelve_online_keeps_two_domains() {
     let (floor, max) = tau_band(spectrum.tau_ns);
     let eq = spectrum.codel_eq_ns;
     assert!(eq + 1 >= floor && eq <= max + 1, "codel_eq {} outside [{}, {}]", eq, floor, max);
-    // THE STORED ROWS: AN OFFLINE CPU'S IS SENTINEL IN ALL FOUR TABLES, AN
-    // ONLINE ONE'S HOLDS ITS SEVEN PEERS AND THEN THE SENTINEL.
-    let phi = t.domain_cross_phi_matrix(&tree);
-    let tb = t.affinity_tables(&reff, &rank, spectrum.phi_dist_scale_q16,
-                               spectrum.codel_eq_ns, &phi);
-    let stride = MAX_AFFINITY_CANDIDATES as usize;
+    // THE STORED ROWS: AN OFFLINE CPU'S IS ALL SENTINEL, AN ONLINE ONE'S HOLDS
+    // ITS SEVEN PEERS, ITS OWN DOMAIN'S FIRST, AND THEN THE SENTINEL.
+    let table = t.rank_table(&rank);
     for cpu in 0..12 {
         let peers = if cpu < 8 { 7 } else { 0 };
-        for slot in 0..stride {
-            let at = cpu * stride + slot;
-            assert_eq!(tb.rank[at] == u32::MAX, slot >= peers, "cpu {} slot {}", cpu, slot);
-            if slot >= peers {
-                assert_eq!(tb.value[at], u32::MAX);
-                assert_eq!(tb.frac[at], u32::MAX);
-                assert_eq!(tb.phi[at], u32::MAX);
-            } else {
-                assert!(tb.frac[at] <= 65536);
-            }
+        for slot in 0..STRIDE {
+            assert_eq!(table[cpu * STRIDE + slot] == u32::MAX, slot >= peers, "cpu {} slot {}", cpu, slot);
         }
     }
-    // THE SMT SIBLING IS THE NEAREST PAIR ON THE MACHINE: FRACTION 0.
-    assert_eq!(tb.frac[0], 0);
+    assert_domain_prefix(&t, &table, &dom);
 }
 
 // prism's 4C: CPUs 0..3, NO SIBLING ONLINE, {0,1,2} ON ONE L3 AND {3} ALONE
@@ -361,14 +385,46 @@ fn four_of_twelve_online_leaves_a_singleton_domain() {
     let dom = t.domain_partition(&tree, 2);
     assert!(dom[0] == dom[1] && dom[1] == dom[2]);
     assert_ne!(dom[0], dom[3]);
-    // CPU 3 HAS NO IN-DOMAIN PEER AND DOES NOT SET THE BOUND.
-    assert_eq!(t.min_in_domain_peers(&rank, &dom), 2);
+    // CPU 3 HAS NO IN-DOMAIN PEER: ITS ROW IS THE OTHER DOMAIN WHOLE.
+    assert_domain_prefix(&t, &t.rank_table(&rank), &dom);
     for cpu in 0..4 {
         assert!(rank[cpu * n..cpu * n + 3].iter().all(|&c| c < 4));
         assert_eq!(rank[cpu * n + 3], u32::MAX);
     }
     // CPU 3'S ROW: THE THREE CROSS-L3 PEERS, ALL AT ONE DISTANCE.
     assert_eq!(&rank[3 * n..3 * n + 3], &[0, 1, 2]);
+}
+
+// THE 12C BOX AT THE WIDTHS BETWEEN, CPUs 0..k ONLINE: EVERY ROW OPENS WITH ITS
+// DOMAIN'S ONLINE PEERS, ON L3s OF 3+2, 3+3, 4+3, 6+3 AND 6+4 ONLINE CPUs.
+#[test]
+fn every_width_between_keeps_each_row_a_domain_prefix() {
+    for k in [5, 6, 7, 9, 10] {
+        let t = box_12c_online(k);
+        let (_, rank, _) = t.compute_resistance_affinity();
+        assert_eq!(t.domain_count(), 2, "{} online", k);
+        let tree = t.compute_domain_tree();
+        let dom = t.domain_partition(&tree, 2);
+        assert_domain_prefix(&t, &t.rank_table(&rank), &dom);
+    }
+}
+
+// A ROW THAT LEAVES ITS DOMAIN AND RETURNS IS REFUSED BEFORE ANY MAP IS
+// WRITTEN.
+#[test]
+fn the_loader_refuses_a_row_that_leaves_its_domain() {
+    let t = box_12c();
+    let (_, rank, _) = t.compute_resistance_affinity();
+    let tree = t.compute_domain_tree();
+    let dom = t.domain_partition(&tree, 2);
+    let mut table = t.rank_table(&rank);
+    assert!(t.check_domain_prefix(&table, &dom).is_ok());
+    // CPU 0'S ROW OPENS WITH ITS FIVE L3 PEERS; ITS FIFTH AND THE OTHER L3'S
+    // FIRST TRADE PLACES.
+    assert_eq!(dom[table[4] as usize], dom[0]);
+    assert_ne!(dom[table[5] as usize], dom[0]);
+    table.swap(4, 5);
+    assert!(t.check_domain_prefix(&table, &dom).is_err());
 }
 
 // THE SWEEP'S AND THE TICK SCAN'S WINDOWS, IN apply_tau_scaling()'s OWN INTEGER

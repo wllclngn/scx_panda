@@ -98,15 +98,15 @@ def _stamp() -> str:
 
 
 def log_info(msg: str) -> None:
-    print(f"{_stamp()} [INFO]   {msg}")
+    print(f"{_stamp()} [INFO]   {msg}", flush=True)
 
 
 def log_warn(msg: str) -> None:
-    print(f"{_stamp()} [WARN]   {msg}")
+    print(f"{_stamp()} [WARN]   {msg}", flush=True)
 
 
 def log_error(msg: str) -> None:
-    print(f"{_stamp()} [ERROR]  {msg}")
+    print(f"{_stamp()} [ERROR]  {msg}", flush=True)
 
 
 def run(cmd: list[str], **kw) -> int:

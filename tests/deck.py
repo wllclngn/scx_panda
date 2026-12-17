@@ -30,7 +30,7 @@ setting, the staged build, the sudo rules, the running game), prints every
 segment, the exact commands and the total time, and starts only on a typed
 `go`.
 
-The records are raw, under ~/.cache/panda-scratch/deck/STAMP-appAPPID/:
+The records are raw, under ~/.cache/panda/deck/STAMP-appAPPID/:
 plan.json, preflight.txt, segments.tsv, snapshots.tsv, seg-NN/ holding the
 sched_ext events at both ends, the segment's kernel log and, on scx_panda's
 segments, its counter lines, and montauk/ holding each capture. sublimation
@@ -88,7 +88,7 @@ ATTACHED = "eBPF trace attached"
 DSQ_MARK = "scx dsq attribution probes attached"
 DSQ_LINE = (f"{DSQ_MARK} (6 of 6), drain on scx_bpf_dsq_move_to_local___v2, insert on "
             "scx_bpf_dsq_insert___v2, vtime insert on scx_bpf_dsq_insert_vtime and __scx_bpf_dsq_insert_vtime")
-OUT_ROOT = Path.home() / ".cache" / "panda-scratch" / "deck"
+OUT_ROOT = Path.home() / ".cache" / "panda" / "deck"
 SWITCH_TIMEOUT = 20.0
 POLL = 5.0
 LOST_AFTER = 30.0
